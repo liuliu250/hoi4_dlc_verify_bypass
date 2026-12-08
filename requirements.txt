@@ -1,0 +1,5 @@
+pefile>=2024.8.26
+capstone>=5.0.9
+keystone-engine>=0.9.2
+
+# mjs_fmt 另需 Node.js 与 prettier（npm install prettier），不走 pip
