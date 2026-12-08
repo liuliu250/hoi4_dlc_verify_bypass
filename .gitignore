@@ -2,4 +2,5 @@
 /asar_resources
 app.asar
 hoi4_patched.exe
+__pycache__/
 .gitignore
