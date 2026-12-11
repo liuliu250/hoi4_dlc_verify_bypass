@@ -46,6 +46,9 @@ memcmp_refs_lite / insn_patch_lite 的参数封装层：地址、范围、机器
 patch 只写新文件，缺省输出到脚本目录 <原名>_patched.exe。
 """
 import re
+import struct
+
+import pefile
 
 import memcmp_refs_lite as _refs
 import insn_patch_lite as _insn
@@ -227,6 +230,18 @@ def dump(exe, start, count=8):
     return "\n".join(f"0x{i['va']:X}  {i['hex']:<30} {i['asm']}" for i in rows)
 
 
+def disasm(exe, start, span=None):
+    """从 start 起在 span 字节范围内顺序解码，返回指令列表。
+
+    start 需落在指令边界上，否则整段错位。
+
+    Returns:
+        list[dict]: 每项含 va / offset / size / bytes / hex / asm
+    """
+    size = DEFAULT_SPAN if span is None else parse_size(span)
+    return _insn.disasm_range(exe, parse_addr(start), size)
+
+
 def find(exe, start, asm, span=None, direction="down"):
     """在范围内搜索一条汇编指令，返回第一个命中的 VA。
 
@@ -251,6 +266,74 @@ def find_all(exe, start, asm, span=None, direction="down"):
     if direction == "down":
         return _insn.find_insns(exe, lo, asm, span=hi - lo, direction="down")
     return _insn.find_insns(exe, hi, asm, span=hi - lo, direction="up")
+
+
+# ---------------------------------------------------------------- PE 结构查询
+
+def _pe_load(exe):
+    """读入 exe，返回 (路径, 原始字节, PE 对象)。"""
+    p = _refs.resolve_exe(exe)
+    data = p.read_bytes()
+    return p, data, pefile.PE(data=data, fast_load=True)
+
+
+def functions(exe):
+    """返回 .pdata 记录的函数区间，按地址升序。
+
+    x64 PE 的异常目录列出每个函数的起止地址，可直接用来划定函数边界。
+
+    Returns:
+        list[(起始VA, 结束VA)]
+    """
+    _, _, pe = _pe_load(exe)
+    base = pe.OPTIONAL_HEADER.ImageBase
+    pe.parse_data_directories(
+        directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXCEPTION"]])
+    segs = [(base + e.struct.BeginAddress, base + e.struct.EndAddress)
+            for e in getattr(pe, "DIRECTORY_ENTRY_EXCEPTION", [])]
+    segs.sort()
+    return segs
+
+
+def func_of(exe, va):
+    """返回包含 va 的函数区间。
+
+    Returns:
+        (起始VA, 结束VA) | None: 不在任何函数内时为 None
+    """
+    va = parse_addr(va)
+    for lo, hi in functions(exe):
+        if lo <= va < hi:
+            return lo, hi
+        if lo > va:
+            break
+    return None
+
+
+def callers(exe, va):
+    """返回所有 call 到 va 的指令地址（只认 .text 里的 E8 rel32 直接调用）。
+
+    间接调用（call [rax+0x10]）与跳转表调用查不到。
+
+    Returns:
+        list[int]: call 指令自身的 VA，升序
+    """
+    va = parse_addr(va)
+    _, data, pe = _pe_load(exe)
+    base = pe.OPTIONAL_HEADER.ImageBase
+    text = next((s for s in pe.sections
+                 if s.Name.rstrip(b"\x00") == b".text"), None)
+    if not text:
+        return []
+
+    tb = data[text.PointerToRawData:text.PointerToRawData + text.SizeOfRawData]
+    tva = base + text.VirtualAddress
+    out = []
+    for m in re.finditer(rb"\xE8....", tb, re.S):
+        rel = struct.unpack_from("<i", tb, m.start() + 1)[0]
+        if tva + m.start() + 5 + rel == va:
+            out.append(tva + m.start())
+    return out
 
 
 # ---------------------------------------------------------------- 生成与写入

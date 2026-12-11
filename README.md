@@ -33,10 +33,29 @@ python main.py -ld "<launcher>\resources" -gd "<game dir>"
 1. 解包 `app.asar` 到 `asar_resources/`
 2. 替换 `dist/main/index.mjs` 中的 DLC 判断
 3. 以原 `app.asar` 为模板重打包，校验通过后写回启动器
-4. 定位 `hoi4.exe` 的水印门控指令并改写
+4. 定位 `hoi4.exe` 的水印判据，把掩码清零（打印该函数的反汇编）
 5. 写回前留 `<文件名>.bak`，已存在则不覆盖
 
 两个目标都做了幂等判断：已打过补丁的会跳过，重复运行不会二次改写。定位失败时直接中止，不修改任何文件。
+
+### hoi4.exe 的补丁点
+
+只改一处：水印判据的掩码。
+
+| 目标 | 原始 | 改为 |
+| --- | --- | --- |
+| 水印判据的掩码 | `test al, 0x70` | `test al, 0` |
+
+判据是 `(合并状态 & 掩码) != 0` 则创建水印控件。掩码清 0 后恒为假，
+不论哪个状态位被置起都不会再显示水印——新版本新增检查（`HookedSteamInterface`、
+`PatchedSteamInterface` 等）时无需再逐个跟踪返回码。
+
+旧版曾改 DLL 哈希校验失败分支的返回码（`mov ebx, 0x10` → `0x1`），
+只能拦住单一返回码，版本一加检查就失效，已弃用。
+
+掩码指令不写死地址，按调用链定位：MD5 引用所在函数（单次校验）
+→ 其调用者所在函数（合并 8 个返回码）
+→ 掩码在合并函数末尾，或在其 thunk 调用者里（取体量 ≤ 0x40 的那个）。
 
 ## 作为库使用
 
@@ -75,6 +94,15 @@ import pekit, memcmp_refs_lite
 addrs = pekit.refs(r"D:\game.exe", "SomeString")              # 引用该字符串的 LEA 地址
 va = pekit.find(r"D:\game.exe", 0x140012345, "test al, al", span=0x100)
 pekit.patch(r"D:\game.exe", va, "je 0x1400123C0")             # 只写新文件
+```
+
+反汇编与函数结构：
+
+```python
+pekit.disasm(r"D:\game.exe", 0x140012345, 0x100)   # 按范围顺序解码，返回指令列表
+pekit.read(r"D:\game.exe", 0x140012345)            # 单条指令
+pekit.func_of(r"D:\game.exe", 0x140012345)         # 所在函数区间，取自 .pdata
+pekit.callers(r"D:\game.exe", 0x140012000)         # 所有 call 到该地址的指令地址
 ```
 
 `pekit` 是 `memcmp_refs_lite` / `insn_patch_lite` 的参数封装层：地址可写 `0x140001000`、`"140001000h"`、`"$140001000"`；范围可写 `0x400`、`"1K"`、`"lo..hi"`；替换内容自动判别汇编还是机器码。

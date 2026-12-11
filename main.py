@@ -1,5 +1,6 @@
 import argparse
 import pathlib
+import re
 import shutil
 import sys
 
@@ -13,12 +14,12 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 
 DLC_CHECK = "this.steamAdapter.isSubscribedApp(e)||t.has(String(e))?!0:!!this.steamAdapter.isDLCInstalled(e)"
 
-GATE_ASM = "mov ebx, 0x10"
-GATE_DONE_ASM = "mov ebx, 0x1"
-GATE_SPAN = 0x100
+GATE_MAX_FUNC = 0x40       # 判据 thunk 的体量上限，用于从调用者里筛出来
+MASK_RE = re.compile(r"^test\s+\w+,\s*(?:0x[0-9a-fA-F]+|\d+)$")
 
 
 def backup(path):
+    path = pathlib.Path(path)
     bak = path.with_name(path.name + ".bak")
     if not bak.exists():
         shutil.copy2(path, bak)
@@ -54,28 +55,114 @@ def patch_launcher(asar_path, work_dir):
     print(f"写回: {asar_path}")
 
 
+def show_asm(exe_path, start, span, mark_va):
+    """打印 [start, start+span) 的汇编，mark_va 那一行加标记。
+
+    范围超出所在函数时截到函数末尾，并去掉尾部的 int3 对齐填充。
+    """
+    end = start + span
+    f = pekit.func_of(exe_path, start)
+    if f and f[1] < end:
+        end = f[1]
+
+    rows = pekit.disasm(exe_path, start, end - start)
+    while rows and rows[-1]["asm"] == "int3":
+        rows.pop()
+    if not rows:
+        print("    （范围内无可解码指令）")
+        return
+    for r in rows:
+        flag = "  <<<" if r["va"] == mark_va else ""
+        print(f"    0x{r['va']:X}  {r['hex']:<26} {r['asm']}{flag}")
+
+
+def write_back(exe_path, va, new):
+    """打补丁并写回原 exe，返回 patch 结果。"""
+    out = SCRIPT_DIR / "hoi4_patched.exe"
+    r = pekit.patch(exe_path, va, new, out=out)
+    print(f"    -> {r['old_asm']}  [{r['old_hex']}]")
+    print(f"    -> {r['hex']}")
+    backup(exe_path)
+    shutil.copy2(out, exe_path)
+    print(f"写回: {exe_path}")
+    return r
+
+
+def find_mask_insn(exe_path, func):
+    """在函数内找 `test reg8, imm8` 且下一条是 setne 的指令。
+
+    Returns:
+        int | None
+    """
+    rows = pekit.disasm(exe_path, func[0], func[1] - func[0])
+    for i, r in enumerate(rows):
+        if not MASK_RE.match(r["asm"]):
+            continue
+        nxt = rows[i + 1]["asm"] if i + 1 < len(rows) else ""
+        if nxt.startswith("setne"):
+            return r["va"]
+    return None
+
+
+def locate_gate_mask(exe_path, refs):
+    """定位水印判据里的 `test reg8, imm8`。
+
+    链路：MD5 引用所在函数（单次校验）→ 其调用者所在函数（合并返回码）
+          → 掩码要么在合并函数末尾（旧版结构），
+            要么在它的 thunk 调用者里（新版结构）。
+
+    Returns:
+        (掩码指令 VA, 所在函数区间) | (None, None)
+    """
+    for ref in refs:
+        checker = pekit.func_of(exe_path, ref)
+        if not checker:
+            continue
+        for c in pekit.callers(exe_path, checker[0]):
+            merge = pekit.func_of(exe_path, c)
+            if not merge:
+                continue
+
+            va = find_mask_insn(exe_path, merge)
+            if va:
+                return va, merge
+
+            for d in pekit.callers(exe_path, merge[0]):
+                f = pekit.func_of(exe_path, d)
+                if f and f[1] - f[0] <= GATE_MAX_FUNC:
+                    va = find_mask_insn(exe_path, f)
+                    if va:
+                        return va, f
+    return None, None
+
+
+def patch_gate_mask(exe_path, refs):
+    """把水印判据的掩码清零，使 (状态 & 掩码) 恒为 0。"""
+    va, func = locate_gate_mask(exe_path, refs)
+    if not va:
+        raise ValueError("未定位到水印判据，hoi4.exe 版本可能已变")
+
+    old = pekit.read(exe_path, va)
+    print()
+    print(f"[补丁点] 水印判据  0x{va:X}")
+    print(f"  范围 0x{func[0]:X} .. 0x{func[1]:X}")
+    show_asm(exe_path, func[0], func[1] - func[0], va)
+
+    if old["bytes"][-1] == 0:
+        print("    掩码已为 0，跳过")
+        return
+
+    code = bytearray(old["bytes"])
+    code[-1] = 0
+    write_back(exe_path, va, bytes(code))
+
+
 def patch_game(exe_path):
     r = memcmp_refs_lite.locate_dll_md5_refs(exe_path, markers=("UnexpectedDLLFile",))
-    refs = r["md5_refs"] or [r["anchor_va"]]
+    refs = r["md5_refs"] or [x[0] for x in r["refs"]]
     print(f"锚点: {r['anchor']}, 引用 {len(refs)} 处")
 
-    for ref in refs:
-        va = pekit.find(exe_path, ref, GATE_ASM, span=GATE_SPAN)
-        if va:
-            out = SCRIPT_DIR / "hoi4_patched.exe"
-            pekit.patch(exe_path, va, GATE_DONE_ASM, out=out)
-            print(f"hoi4.exe: 0x{va:X} {GATE_ASM} -> {GATE_DONE_ASM}")
-            backup(exe_path)
-            shutil.copy2(out, exe_path)
-            print(f"写回: {exe_path}")
-            return
-
-    for ref in refs:
-        if pekit.find(exe_path, ref, GATE_DONE_ASM, span=GATE_SPAN):
-            print("hoi4.exe: 门控已是补丁状态，跳过")
-            return
-
-    raise ValueError("未找到门控指令，hoi4.exe 版本可能已变")
+    patch_gate_mask(exe_path, refs)
 
 
 def main():
@@ -99,7 +186,11 @@ def main():
     print(f"启动器: {asar_path}")
     print(f"游戏  : {exe_path}")
 
-    patch_launcher(asar_path, SCRIPT_DIR / "asar_resources")
+    try:
+        patch_launcher(asar_path, SCRIPT_DIR / "asar_resources")
+    except Exception:
+        pass
+
     patch_game(exe_path)
 
 

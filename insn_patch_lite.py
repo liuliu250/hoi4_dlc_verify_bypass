@@ -277,6 +277,27 @@ def read_insns(exe_path, va, count=8):
     return out
 
 
+def disasm_range(exe_path, start_va, span=0x100):
+    """从 start_va 起在 [start_va, start_va+span) 内顺序解码，只读一次文件。
+
+    start_va 需落在指令边界上（通常是已知的指令地址），否则整段都会错位。
+    遇到无法解码的字节即停止。
+
+    Returns:
+        list[dict]: 每项字段同 read_insn
+    """
+    _, data, pe = _load(exe_path)
+    out, cur, hi = [], start_va, start_va + int(span)
+    while cur < hi:
+        try:
+            insn = _read_insn(pe, data, cur)
+        except ValueError:
+            break
+        out.append(insn)
+        cur += insn["size"]
+    return out
+
+
 def _assemble(asm, va, bits):
     """在地址 va 处汇编 asm，返回机器码。
 
